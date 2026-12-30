@@ -1,0 +1,34 @@
+name: Build deskbot firmware
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: espressif/idf:v6.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: kit
+      - uses: actions/checkout@v4
+        with:
+          repository: 78/xiaozhi-esp32
+          ref: v2.5.0
+          path: src
+      - name: Add reminders
+        run: python3 kit/deskbot/apply.py src
+      - name: Build
+        shell: bash
+        run: |
+          source $IDF_PATH/export.sh
+          cd src
+          python scripts/build.py freenove-esp32s3-display-2.8-lcd --name freenove-esp32s3-display-2.8-lcd --language ar-SA
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deskbot-firmware
+          path: src/build/merged-binary.bin
+          if-no-files-found: error
