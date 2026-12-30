@@ -1,26 +1,37 @@
 #include "web_tools.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cJSON.h>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <esp_flash.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "application.h"
 #include "board.h"
+#include "display.h"
 #include "mcp_server.h"
+#include "web_socket.h"
 
 #define TAG "WebTools"
 
 namespace {
 constexpr int kTimeoutMs = 8000;
 constexpr int64_t kTotalUs = 12 * 1000 * 1000;
+constexpr int64_t kGeminiUs = 20 * 1000 * 1000;
+// The Gemini key is written by the installer to this unused flash sector (between phy_init and
+// ota_0), so it is never in the repository or in the firmware file.
+constexpr uint32_t kKeyAddress = 0x10000;
+const char kKeyMark[] = "DESKBOT-KEY:";
 constexpr size_t kReplyLimit = 2600;
 constexpr size_t kChunk = 2048;
 const char* const kNoInternet = "The internet source did not answer. Tell the user to try again in a minute";
@@ -66,7 +77,7 @@ bool Fetch(const std::string& url, const std::string& body,
         return false;
     }
     http->SetTimeout(kTimeoutMs);
-    http->SetHeader("User-Agent", "deskbot/3.0");
+    http->SetHeader("User-Agent", "deskbot/4.0");
     http->SetHeader("Accept-Encoding", "identity");
     for (const auto& header : headers) {
         http->SetHeader(header.first, header.second);
@@ -196,6 +207,121 @@ std::string Search(const std::string& query, bool recent) {
     return out;
 }
 
+// ---------- Google Search through the Gemini Live API ----------
+std::string GeminiKey() {
+    char raw[256] = {};
+    if (esp_flash_read(nullptr, raw, kKeyAddress, sizeof(raw) - 1) != ESP_OK ||
+        strncmp(raw, kKeyMark, sizeof(kKeyMark) - 1) != 0) {
+        return "";
+    }
+    std::string key;
+    for (const char* c = raw + sizeof(kKeyMark) - 1; isalnum(static_cast<unsigned char>(*c)) ||
+                                                     *c == '.' || *c == '_' || *c == '-'; c++) {
+        key += *c;
+    }
+    return key;
+}
+
+bool SendJson(WebSocket& socket, const Json& json) {
+    char* raw = cJSON_PrintUnformatted(json.get());
+    if (raw == nullptr) {
+        return false;
+    }
+    std::string text = raw;
+    cJSON_free(raw);
+    return socket.Send(text);
+}
+
+std::string AskGoogle(const std::string& query, const std::string& now) {
+    std::string key = GeminiKey();
+    if (key.empty()) {
+        ESP_LOGW(TAG, "No Gemini key on the board");
+        return "";
+    }
+    // Declared before the socket: its receive task uses them until it is destroyed.
+    std::mutex mutex;
+    std::vector<std::string> inbox;
+    bool closed = false;
+
+    auto socket = Board::GetInstance().GetNetwork()->CreateWebSocket(4);
+    if (!socket) {
+        return "";
+    }
+    // Runs on a small stack: keep only the messages with text, drop the pure audio ones.
+    socket->OnData([&](const char* data, size_t size, bool) {
+        std::string_view message(data, size);
+        for (const char* wanted : {"setupComplete", "outputTranscription", "generationComplete",
+                                   "turnComplete", "groundingMetadata"}) {
+            if (message.find(wanted) != std::string_view::npos) {
+                std::lock_guard<std::mutex> lock(mutex);
+                inbox.emplace_back(message);
+                return;
+            }
+        }
+    });
+    socket->OnDisconnected([&]() {
+        std::lock_guard<std::mutex> lock(mutex);
+        closed = true;
+    });
+
+    int64_t start = esp_timer_get_time();
+    std::string url = "wss://generativelanguage.googleapis.com/ws/"
+                      "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=";
+    if (!socket->Connect((url + key).c_str())) {
+        ESP_LOGE(TAG, "Gemini: no connection");
+        return "";
+    }
+    Json setup(cJSON_Parse(R"({"setup":{"model":"models/gemini-live-1",
+        "generationConfig":{"responseModalities":["AUDIO"]},"outputAudioTranscription":{},
+        "tools":[{"googleSearch":{}}],
+        "systemInstruction":{"parts":[{"text":"You are the search engine of a voice assistant in Morocco. Always use Google Search before you answer. Answer at once in clear standard Arabic, in two to four short sentences, with the exact names, numbers, dates and times you found. No greeting, no question back. If Google does not have the answer, say so; never guess."}]}}})"),
+               cJSON_Delete);
+    if (!SendJson(*socket, setup)) {
+        return "";
+    }
+
+    std::string answer;
+    int searches = 0;
+    int64_t finished = 0;
+    bool done = false;
+    while (!done) {
+        std::vector<std::string> messages;
+        bool ended;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            messages.swap(inbox);
+            ended = closed;
+        }
+        for (const auto& message : messages) {
+            Json root(cJSON_ParseWithLength(message.data(), message.size()), cJSON_Delete);
+            if (cJSON_HasObjectItem(root.get(), "setupComplete")) {
+                Json ask(cJSON_CreateObject(), cJSON_Delete);
+                cJSON* input = cJSON_AddObjectToObject(ask.get(), "realtimeInput");
+                cJSON_AddStringToObject(input, "text", (now + "Search Google and answer: " + query).c_str());
+                SendJson(*socket, ask);
+            }
+            const cJSON* content = cJSON_GetObjectItem(root.get(), "serverContent");
+            answer += Text(cJSON_GetObjectItem(content, "outputTranscription"), "text");
+            searches += cJSON_GetArraySize(
+                cJSON_GetObjectItem(cJSON_GetObjectItem(content, "groundingMetadata"), "webSearchQueries"));
+            // turnComplete comes only after the time needed to play the audio, so do not wait for it
+            if (finished == 0 && cJSON_IsTrue(cJSON_GetObjectItem(content, "generationComplete"))) {
+                finished = esp_timer_get_time();
+            }
+            done = done || cJSON_IsTrue(cJSON_GetObjectItem(content, "turnComplete"));
+        }
+        int64_t time_now = esp_timer_get_time();
+        done = done || ended || time_now - start > kGeminiUs ||
+               (finished != 0 && time_now - finished > 700 * 1000);
+        if (!done) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+    }
+    ESP_LOGI(TAG, "Gemini: %d Google searches, %d bytes, %d ms", searches, static_cast<int>(answer.size()),
+             static_cast<int>((esp_timer_get_time() - start) / 1000));
+    return answer;
+}
+
 std::string Now() {
     time_t now = time(nullptr);
     struct tm tm;
@@ -223,13 +349,18 @@ void RegisterWebTools() {
         [](const PropertyList& properties) -> ToolResult {
             TaskPriorityReset priority(1);
             auto query = Clip(properties["query"].value<std::string>(), 300);
-            std::string out = Search(query, properties["recent"].value<bool>());
+            auto now = Now();
+            Board::GetInstance().GetDisplay()->ShowNotification("كنقلب فجوجل...", 15000);
+            std::string out = AskGoogle(query, now);
+            if (out.empty()) {
+                out = Search(query, properties["recent"].value<bool>());
+            }
             if (out.empty()) {
                 out = News(query);  // the free search has a limit; headlines still help
             }
             if (out.empty()) {
                 return std::unexpected(kNoInternet);
             }
-            return ReturnValue(Clip(Now() + out, kReplyLimit, false));
+            return ReturnValue(Clip(now + out, kReplyLimit, false));
         });
 }
