@@ -1,0 +1,64 @@
+"""Add the deskbot reminders to the official xiaozhi-esp32 v2.5.0 source."""
+import json
+import shutil
+import sys
+from pathlib import Path
+
+here, src = Path(__file__).resolve().parent, Path(sys.argv[1])
+NAME = "freenove-esp32s3-display-2.8-lcd"
+board_file = next((src / "main/boards").rglob(NAME + ".cc"))
+board = board_file.parent
+
+
+def swap(path, old, new):
+    text = path.read_text(encoding="utf-8")
+    if text.count(old) != 1:
+        sys.exit(f"{path}: expected exactly one '{old}', found {text.count(old)}")
+    path.write_text(text.replace(old, new), encoding="utf-8")
+
+
+for name in ("reminder.h", "reminder.cc", "deskbot_arabic_font.c", "web_tools.h", "web_tools.cc"):
+    shutil.copy(here / name, board / name)
+swap(board_file, '#include "mcp_server.h"\n', '#include "mcp_server.h"\n#include "reminder.h"\n#include "web_tools.h"\n')
+swap(board_file, "    void InitializeTools() {\n    }", "    void InitializeTools() {\n        Reminder::GetInstance().Start();\n        RegisterWebTools();\n    }")
+# a long touch opens the Wi-Fi setup: make it harder to do by accident
+swap(board_file, "press > 3000", "press > 8000")
+# the official update would erase the reminders feature
+swap(src / "main/application.cc", "if (ota_->HasNewVersion()) {", "if (false && ota_->HasNewVersion()) {")
+
+# --- Arabic on the screen: right to left, joined letters, more than one line ---
+cfg = board / "config.json"
+data = json.loads(cfg.read_text(encoding="utf-8"))
+data["builds"][0]["sdkconfig_append"] = ["CONFIG_LV_USE_BIDI=y", "CONFIG_LV_USE_ARABIC_PERSIAN_CHARS=y",
+                                         "CONFIG_ESP_MAIN_TASK_STACK_SIZE=12288"]
+cfg.write_text(json.dumps(data, indent=4), encoding="utf-8")
+
+ui = src / "main/display/lvgl_display"
+FALLBACK = "font_.fallback = &deskbot_arabic_font;"
+swap(ui / "lvgl_font.h", "class LvglFont {", 'extern "C" const lv_font_t deskbot_arabic_font;\n\nclass LvglFont {')
+swap(ui / "lvgl_font.h", ": font_(*font) {}", ": font_(*font) { " + FALLBACK + " }")
+swap(ui / "lvgl_font.cc", "    font_ = cbin_font_create(static_cast<uint8_t*>(data));\n",
+     "    font_ = cbin_font_create(static_cast<uint8_t*>(data));\n"
+     "    if (font_ != nullptr) {\n        font_->fallback = &deskbot_arabic_font;\n    }\n")
+swap(ui / "dynamic_glyph_cache.cc", '#include "dynamic_glyph_cache.h"\n',
+     '#include "dynamic_glyph_cache.h"\n#include "lvgl_font.h"\n')
+swap(ui / "dynamic_glyph_cache.cc", "font_.fallback = nullptr;", FALLBACK)
+
+lcd = src / "main/display/lcd_display.cc"
+text = lcd.read_text(encoding="utf-8")
+line = "    lv_obj_set_style_text_font(screen, text_font, 0);\n"
+if text.count(line) != 3:
+    sys.exit("lcd_display.cc changed")
+# ':' '.' and '/' are left out of the neutral characters so that 09:30 is not turned into 30:09
+text = text.replace(line, line + "    lv_obj_set_style_base_dir(screen, LV_BASE_DIR_AUTO, 0);\n"
+                    "    lv_bidi_set_custom_neutrals_static(\" \\t\\n\\r,;'\\\"`!?%\\\\-=()[]{}<>@#&$|\");\n")
+first = text.index("#define TAG")
+text = text[:first] + 'extern "C" void lv_bidi_set_custom_neutrals_static(const char* neutrals);\n\n' + text[first:]
+lcd.write_text(text, encoding="utf-8")
+swap(src / "main/Kconfig.projbuild", "    depends on USE_DEFAULT_MESSAGE_STYLE\n    default n\n",
+     "    depends on USE_DEFAULT_MESSAGE_STYLE\n    default y\n")
+
+# wake word "Jarvis" unless another one is given
+swap(src / "scripts/build.py", "    args = parser.parse_args(cli_args)\n",
+     "    args = parser.parse_args(cli_args)\n    if args.board and not args.wake_word:\n        args.wake_word = \"wn9_jarvis_tts\"\n")
+print("board:", board.relative_to(src / "main/boards").as_posix())
