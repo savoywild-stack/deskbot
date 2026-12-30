@@ -17,7 +17,8 @@ def swap(path, old, new):
     path.write_text(text.replace(old, new), encoding="utf-8")
 
 
-for name in ("reminder.h", "reminder.cc", "deskbot_arabic_font.c", "web_tools.h", "web_tools.cc"):
+for name in ("reminder.h", "reminder.cc", "deskbot_arabic_font.c", "web_tools.h", "web_tools.cc",
+             "gemini_protocol.h", "gemini_protocol.cc"):
     shutil.copy(here / name, board / name)
 swap(board_file, '#include "mcp_server.h"\n', '#include "mcp_server.h"\n#include "reminder.h"\n#include "web_tools.h"\n')
 swap(board_file, "    void InitializeTools() {\n    }", "    void InitializeTools() {\n        Reminder::GetInstance().Start();\n        RegisterWebTools();\n    }")
@@ -25,6 +26,37 @@ swap(board_file, "    void InitializeTools() {\n    }", "    void InitializeTool
 swap(board_file, "press > 3000", "press > 8000")
 # the official update would erase the reminders feature
 swap(src / "main/application.cc", "if (ota_->HasNewVersion()) {", "if (false && ota_->HasNewVersion()) {")
+
+# --- Gemini speaks first, xiaozhi is the reserve ---
+app = src / "main/application.cc"
+swap(app, "    protocol_->OnConnected([this]() { DismissAlert(); });",
+     "    protocol_ = WrapWithGemini(std::move(protocol_));\n    protocol_->OnConnected([this]() { DismissAlert(); });")
+swap(app, "void Application::InitializeProtocol() {",
+     "std::unique_ptr<Protocol> WrapWithGemini(std::unique_ptr<Protocol> inner);\n\nvoid Application::InitializeProtocol() {")
+swap(src / "main/protocols/protocol.h", "    std::vector<uint8_t> payload;\n};",
+     "    std::vector<uint8_t> payload;\n    bool pcm = false;  // payload is plain 16 bit sound, not Opus\n};")
+service = src / "main/audio/audio_service"
+swap(service.with_suffix(".h"), "    void ResetDecoder();\n",
+     "    void ResetDecoder();\n    void SetRawUplink(bool raw) { raw_uplink_ = raw; }\n")
+swap(service.with_suffix(".h"), "    std::atomic<bool> service_stopped_{true};\n",
+     "    std::atomic<bool> service_stopped_{true};\n    std::atomic<bool> raw_uplink_{false};\n")
+swap(service.with_suffix(".cc"), "            bool decoded = false;\n            if (opus_decoder_ != nullptr) {",
+     "            bool decoded = false;\n            if (packet->pcm) {\n"
+     "                task.pcm.resize(packet->payload.size() / sizeof(int16_t));\n"
+     "                memcpy(task.pcm.data(), packet->payload.data(), task.pcm.size() * sizeof(int16_t));\n"
+     "                decoded = true;\n            } else if (opus_decoder_ != nullptr) {")
+swap(service.with_suffix(".cc"), "            if (opus_encoder_ != nullptr && task.pcm.size() == encoder_frame_size_) {",
+     "            if (raw_uplink_ && task.type == kAudioTaskTypeEncodeToSendQueue) {\n"
+     "                packet->pcm = true;\n"
+     "                auto* bytes = reinterpret_cast<const uint8_t*>(task.pcm.data());\n"
+     "                packet->payload.assign(bytes, bytes + task.pcm.size() * sizeof(int16_t));\n"
+     "                {\n                    std::lock_guard<std::mutex> lock2(audio_queue_mutex_);\n"
+     "                    if (audio_send_queue_.size() >= MAX_SEND_PACKETS_IN_QUEUE) {\n"
+     "                        audio_send_queue_.pop_front();\n                    }\n"
+     "                    audio_send_queue_.push_back(std::move(packet));\n                }\n"
+     "                if (callbacks_.on_send_queue_available) {\n"
+     "                    callbacks_.on_send_queue_available();\n                }\n"
+     "            } else if (opus_encoder_ != nullptr && task.pcm.size() == encoder_frame_size_) {")
 
 # --- Arabic on the screen: right to left, joined letters, more than one line ---
 cfg = board / "config.json"

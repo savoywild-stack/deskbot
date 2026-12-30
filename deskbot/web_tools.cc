@@ -28,10 +28,6 @@ namespace {
 constexpr int kTimeoutMs = 8000;
 constexpr int64_t kTotalUs = 12 * 1000 * 1000;
 constexpr int64_t kGeminiUs = 20 * 1000 * 1000;
-// The Gemini key is written by the installer to this unused flash sector (between phy_init and
-// ota_0), so it is never in the repository or in the firmware file.
-constexpr uint32_t kKeyAddress = 0x10000;
-const char kKeyMark[] = "DESKBOT-KEY:";
 constexpr size_t kReplyLimit = 2600;
 constexpr size_t kChunk = 2048;
 const char* const kNoInternet = "The internet source did not answer. Tell the user to try again in a minute";
@@ -77,7 +73,7 @@ bool Fetch(const std::string& url, const std::string& body,
         return false;
     }
     http->SetTimeout(kTimeoutMs);
-    http->SetHeader("User-Agent", "deskbot/4.0");
+    http->SetHeader("User-Agent", "deskbot/5.0");
     http->SetHeader("Accept-Encoding", "identity");
     for (const auto& header : headers) {
         http->SetHeader(header.first, header.second);
@@ -208,20 +204,6 @@ std::string Search(const std::string& query, bool recent) {
 }
 
 // ---------- Google Search through the Gemini Live API ----------
-std::string GeminiKey() {
-    char raw[256] = {};
-    if (esp_flash_read(nullptr, raw, kKeyAddress, sizeof(raw) - 1) != ESP_OK ||
-        strncmp(raw, kKeyMark, sizeof(kKeyMark) - 1) != 0) {
-        return "";
-    }
-    std::string key;
-    for (const char* c = raw + sizeof(kKeyMark) - 1; isalnum(static_cast<unsigned char>(*c)) ||
-                                                     *c == '.' || *c == '_' || *c == '-'; c++) {
-        key += *c;
-    }
-    return key;
-}
-
 bool SendJson(WebSocket& socket, const Json& json) {
     char* raw = cJSON_PrintUnformatted(json.get());
     if (raw == nullptr) {
@@ -331,6 +313,29 @@ std::string Now() {
     return text;
 }
 }  // namespace
+
+// The installer writes "DESKBOT-KEY:<key>\nVOICE:<name>\n" to an unused flash sector (between
+// phy_init and ota_0), so the key is never in the repository or in the firmware file.
+static std::string FlashValue(const char* mark) {
+    char raw[256] = {};
+    if (esp_flash_read(nullptr, raw, 0x10000, sizeof(raw) - 1) != ESP_OK || strncmp(raw, "DESKBOT-KEY:", 12) != 0) {
+        return "";
+    }
+    const char* c = strstr(raw, mark);
+    std::string value;
+    for (c = c == nullptr ? "" : c + strlen(mark);
+         isalnum(static_cast<unsigned char>(*c)) || *c == '.' || *c == '_' || *c == '-'; c++) {
+        value += *c;
+    }
+    return value;
+}
+
+std::string GeminiKey() { return FlashValue("DESKBOT-KEY:"); }
+
+std::string GeminiVoice() {
+    auto voice = FlashValue("\nVOICE:");
+    return voice.empty() ? "Charon" : voice;
+}
 
 void RegisterWebTools() {
     McpServer::GetInstance().AddTool(
