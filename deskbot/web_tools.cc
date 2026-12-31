@@ -73,7 +73,7 @@ bool Fetch(const std::string& url, const std::string& body,
         return false;
     }
     http->SetTimeout(kTimeoutMs);
-    http->SetHeader("User-Agent", "deskbot/5.0");
+    http->SetHeader("User-Agent", "deskbot/6.0");
     http->SetHeader("Accept-Encoding", "identity");
     for (const auto& header : headers) {
         http->SetHeader(header.first, header.second);

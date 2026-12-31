@@ -18,7 +18,8 @@ def swap(path, old, new):
 
 
 for name in ("reminder.h", "reminder.cc", "deskbot_arabic_font.c", "web_tools.h", "web_tools.cc",
-             "gemini_protocol.h", "gemini_protocol.cc"):
+             "gemini_protocol.h", "gemini_protocol.cc",
+             "face.h", "face.cc"):
     shutil.copy(here / name, board / name)
 swap(board_file, '#include "mcp_server.h"\n', '#include "mcp_server.h"\n#include "reminder.h"\n#include "web_tools.h"\n')
 swap(board_file, "    void InitializeTools() {\n    }", "    void InitializeTools() {\n        Reminder::GetInstance().Start();\n        RegisterWebTools();\n    }")
@@ -89,6 +90,29 @@ text = text[:first] + 'extern "C" void lv_bidi_set_custom_neutrals_static(const 
 lcd.write_text(text, encoding="utf-8")
 swap(src / "main/Kconfig.projbuild", "    depends on USE_DEFAULT_MESSAGE_STYLE\n    default n\n",
      "    depends on USE_DEFAULT_MESSAGE_STYLE\n    default y\n")
+
+# --- the moving face ---
+swap(lcd, '#include "lcd_display.h"\n', f'#include "lcd_display.h"\n#include "../boards/{board.relative_to(src / "main/boards").as_posix()}/face.h"\n')
+swap(lcd, "    lv_obj_center(emoji_image_);\n    lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);\n\n    /* Middle layer",
+     "    lv_obj_center(emoji_image_);\n    lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);\n"
+     "    lv_obj_add_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN);\n"
+     "    DeskbotFace::GetInstance().Create(emoji_box_, &bottom_bar_);\n\n    /* Middle layer")
+swap(lcd, "void LcdDisplay::SetEmotion(const char* emotion) {\n",
+     "void LcdDisplay::SetEmotion(const char* emotion) {\n    {\n        DisplayLockGuard lock(this);\n"
+     "        if (DeskbotFace::GetInstance().SetEmotion(emotion)) {\n            return;\n        }\n    }\n")
+swap(lcd, "    lv_anim_delete(chat_message_label_, nullptr);\n",
+     "    lv_anim_delete(chat_message_label_, nullptr);\n    DeskbotFace::GetInstance().OnText(role, content);\n")
+swap(lcd, 'std::string theme_name = settings.GetString("theme", "light");', 'std::string theme_name = "dark";  // the face needs a black screen')
+swap(src / "main/mcp_server.cc", "if (display && display->GetTheme() != nullptr) {",
+     "if (false && display && display->GetTheme() != nullptr) {  // a white screen would spoil the face")
+include = f'#include "../boards/{board.relative_to(src / "main/boards").as_posix()}/face.h"\n'
+swap(service.with_suffix(".cc"), '#include "audio_service.h"\n', '#include "audio_service.h"\n' + include)
+swap(service.with_suffix(".cc"), "        codec_->OutputData(task.pcm);\n",
+     "        DeskbotFace::GetInstance().Spoken(task.pcm.data(), task.pcm.size(), codec_->output_sample_rate());\n"
+     "        codec_->OutputData(task.pcm);\n")
+swap(service.with_suffix(".cc"), "            packet->timestamp = task.timestamp;\n\n",
+     "            packet->timestamp = task.timestamp;\n            if (task.type == kAudioTaskTypeEncodeToSendQueue) {\n"
+     "                DeskbotFace::GetInstance().Heard(task.pcm.data(), task.pcm.size());\n            }\n\n")
 
 # wake word "Jarvis" unless another one is given
 swap(src / "scripts/build.py", "    args = parser.parse_args(cli_args)\n",
